@@ -34,12 +34,103 @@ function shopifyProductUrl(product: Product): string | null {
     : product.onlineStoreUrl;
 }
 
+interface ProductsPage {
+  nodes: Product[];
+  pageInfo: {
+    hasNextPage: boolean;
+    endCursor: string | null;
+  };
+}
+
 interface GraphQLResponse {
   data?: {
-    products?: {
-      nodes: Product[];
-    };
+    products?: ProductsPage;
   };
+  errors?: Array<{ message: string }>;
+}
+
+const PRODUCTS_QUERY = `
+  query Products($first: Int!, $after: String) {
+    products(first: $first, after: $after) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+        title
+        handle
+        availableForSale
+        onlineStoreUrl
+        priceRange {
+          minVariantPrice {
+            amount
+            currencyCode
+          }
+        }
+        images(first: 1) {
+          nodes {
+            url
+          }
+        }
+        variants(first: 1) {
+          nodes {
+            id
+          }
+        }
+      }
+    }
+  }
+`;
+
+async function fetchAllProducts(
+  storeDomain: string,
+  storefrontToken: string
+): Promise<Product[]> {
+  const products: Product[] = [];
+  let after: string | null = null;
+
+  while (true) {
+    const res = await fetch(
+      `https://${storeDomain}/api/2024-07/graphql.json`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Shopify-Storefront-Access-Token": storefrontToken,
+        },
+        body: JSON.stringify({
+          query: PRODUCTS_QUERY,
+          variables: { first: 250, after },
+        }),
+        cache: "no-store",
+        signal: AbortSignal.timeout(10000),
+      }
+    );
+
+    const data: GraphQLResponse = await res.json();
+
+    if (!res.ok || data.errors?.length) {
+      const shopifyMessage = data.errors?.[0]?.message;
+      if (res.status === 402) {
+        throw new Error(
+          "Shopify store is unavailable. Open Shopify Admin → Settings → Plan and make sure your store subscription is active."
+        );
+      }
+      throw new Error(
+        shopifyMessage ?? `Failed to fetch products (${res.status})`
+      );
+    }
+
+    const page = data.data?.products;
+    if (!page) break;
+
+    products.push(...page.nodes);
+
+    if (!page.pageInfo.hasNextPage) break;
+    after = page.pageInfo.endCursor;
+  }
+
+  return products;
 }
 
 // Helper to format prices like "18.000 ISK" instead of "18000.0 ISK"
@@ -66,44 +157,21 @@ export default async function Home() {
     throw new Error('Missing required Shopify environment variables');
   }
 
-  // STEP 2: Make the GraphQL request to Shopify
-  const res = await fetch(
-    // Build URL from environment variable (e.g., "https://my-store.myshopify.com/api/2024-07/graphql.json")
-    `https://${process.env.SHOPIFY_STORE_DOMAIN}/api/2024-07/graphql.json`,
-    {
-      // GraphQL always uses POST method (even for reading data)
-      method: "POST",
-      headers: {
-        // Tell server we're sending JSON data
-        "Content-Type": "application/json",
-        // Authenticate with Shopify using our secret token
-        "X-Shopify-Storefront-Access-Token": process.env.SHOPIFY_STOREFRONT_TOKEN,
-      },
-      // Published Online Store products, with the Shopify URL and first variant
-      body: JSON.stringify({
-        query: `{ products(first: 50) { nodes { title handle availableForSale onlineStoreUrl priceRange { minVariantPrice { amount currencyCode } } images(first:1){nodes{url}} variants(first:1){nodes{id}} } } }`,
-      }),
-      // Next.js caching - revalidate every 10 seconds for fresh data
-      next: { revalidate: 10 },
-      // Security timeout - kill request if it takes longer than 10 seconds
-      signal: AbortSignal.timeout(10000),
-    }
-  );
+  let products: Product[] = [];
+  let shopError: string | null = null;
 
-  // STEP 3: Check if the request was successful
-  if (!res.ok) {
-    // Don't expose full error details to avoid leaking sensitive info
-    throw new Error(`Failed to fetch products: ${res.status}`);
+  try {
+    products = (await fetchAllProducts(
+      process.env.SHOPIFY_STORE_DOMAIN,
+      process.env.SHOPIFY_STOREFRONT_TOKEN
+    ))
+      .filter((product) => Boolean(product.onlineStoreUrl))
+      .sort((a, b) => Number(b.availableForSale) - Number(a.availableForSale));
+  } catch (error) {
+    shopError =
+      error instanceof Error ? error.message : "Unable to load products.";
+    console.error(shopError);
   }
-  
-  // STEP 4: Parse the JSON response into JavaScript objects
-  const data: GraphQLResponse = await res.json();
-  
-  // STEP 5: Extract products safely - use empty array if data is missing
-  // The ?. operator prevents crashes if any part of the nested structure is undefined
-  const products: Product[] = (data?.data?.products?.nodes ?? [])
-    .filter((product) => Boolean(product.onlineStoreUrl))
-    .sort((a, b) => Number(b.availableForSale) - Number(a.availableForSale));
 
   return (
     <div className="h-screen bg-white relative overflow-hidden">
@@ -265,6 +333,11 @@ export default async function Home() {
         <div className="h-full flex flex-col justify-start items-start overflow-y-auto overflow-x-hidden scrollbar-hide touch-scroll pb-24">
           {/* 3 columns from lg up; images stay within their cell so they cannot overlap */}
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 w-full p-4">
+            {shopError && (
+              <p className="col-span-full font-amaranth text-black text-sm md:text-base p-4">
+                {shopError}
+              </p>
+            )}
             {products.map((p: Product) => {
               const productUrl = shopifyProductUrl(p);
               if (!productUrl) return null;
