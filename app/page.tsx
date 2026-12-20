@@ -5,6 +5,8 @@ import Link from "next/link";
 interface Product {
   title: string;
   handle: string;
+  availableForSale: boolean;
+  onlineStoreUrl: string | null;
   priceRange: {
     minVariantPrice: {
       amount: string;
@@ -16,6 +18,20 @@ interface Product {
       url: string;
     }>;
   };
+  variants: {
+    nodes: Array<{
+      id: string;
+    }>;
+  };
+}
+
+function shopifyProductUrl(product: Product): string | null {
+  if (!product.onlineStoreUrl) return null;
+
+  const variantId = product.variants.nodes[0]?.id.split("/").pop();
+  return variantId
+    ? `${product.onlineStoreUrl}?variant=${variantId}`
+    : product.onlineStoreUrl;
 }
 
 interface GraphQLResponse {
@@ -63,9 +79,9 @@ export default async function Home() {
         // Authenticate with Shopify using our secret token
         "X-Shopify-Storefront-Access-Token": process.env.SHOPIFY_STOREFRONT_TOKEN,
       },
-      // The GraphQL query - gets first 5 products with title, handle, price, and first image
+      // Published Online Store products, with the Shopify URL and first variant
       body: JSON.stringify({
-        query: `{ products(first: 5) { nodes { title handle priceRange { minVariantPrice { amount currencyCode } } images(first:1){nodes{url}} } } }`,
+        query: `{ products(first: 50) { nodes { title handle availableForSale onlineStoreUrl priceRange { minVariantPrice { amount currencyCode } } images(first:1){nodes{url}} variants(first:1){nodes{id}} } } }`,
       }),
       // Next.js caching - revalidate every 10 seconds for fresh data
       next: { revalidate: 10 },
@@ -85,7 +101,9 @@ export default async function Home() {
   
   // STEP 5: Extract products safely - use empty array if data is missing
   // The ?. operator prevents crashes if any part of the nested structure is undefined
-  const products: Product[] = data?.data?.products?.nodes ?? [];
+  const products: Product[] = (data?.data?.products?.nodes ?? [])
+    .filter((product) => Boolean(product.onlineStoreUrl))
+    .sort((a, b) => Number(b.availableForSale) - Number(a.availableForSale));
 
   return (
     <div className="h-screen bg-white relative overflow-hidden">
@@ -245,51 +263,70 @@ export default async function Home() {
         }}
       >
         <div className="h-full flex flex-col justify-start items-start overflow-y-auto overflow-x-hidden scrollbar-hide touch-scroll pb-24">
-          {/* Desktop: 3 columns, Mobile: 1 column */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 w-full p-4">
-            {products.map((p: Product) => (
-              <div key={p.handle} className="flex flex-col items-center p-2">
+          {/* 3 columns from lg up; images stay within their cell so they cannot overlap */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 w-full p-4">
+            {products.map((p: Product) => {
+              const productUrl = shopifyProductUrl(p);
+              if (!productUrl) return null;
+
+              return (
+              <div key={p.handle} className="flex flex-col items-center p-2 min-w-0">
                 {/* Product Image with Hover Price Overlay - Clickable */}
                 <a
-                  href={`https://${process.env.NEXT_PUBLIC_SHOP_DOMAIN}/products/${p.handle}`}
+                  href={productUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="relative mb-3 group block"
+                  className="relative mb-3 group block w-full max-w-[22rem] lg:max-w-80"
                 >
                   {p.images.nodes[0] ? (
                     <img
                       src={p.images.nodes[0].url}
                       alt={p.title}
-                      className="w-full max-w-[22rem] h-auto md:w-80 md:h-80 object-cover"
+                      className={`w-full h-auto object-cover lg:aspect-square ${
+                        p.availableForSale ? "" : "opacity-50"
+                      }`}
                     />
                   ) : (
-                    <div className="w-52 h-52 md:w-64 md:h-64 bg-gray-200 flex items-center justify-center text-gray-400 text-xs">
+                    <div className={`w-full aspect-square max-w-52 lg:max-w-64 bg-gray-200 flex items-center justify-center text-gray-400 text-xs ${
+                      p.availableForSale ? "" : "opacity-50"
+                    }`}>
                       No Image
                     </div>
                   )}
-                  
-                  {/* Price overlay on desktop hover */}
-                  <div className="absolute inset-0 hidden md:flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity duration-200">
-                    <span className="text-white text-shadow-[0_0_1px_#000,0_0_1px_#000,0_0_1px_#000,0_0_1px_#000] font-bold text-4xl md:text-5xl bg-opacity-80 px-4 py-2">
-                      {formatPrice(
-                        p.priceRange.minVariantPrice.amount,
-                        p.priceRange.minVariantPrice.currencyCode
-                      )}
-                    </span>
-                  </div>
 
-                  {/* Mobile: always show price because hover is unavailable */}
-                  <div className="absolute inset-0 flex md:hidden items-center justify-center">
-                    <span className="text-white text-shadow-[0_0_1px_#000,0_0_1px_#000,0_0_1px_#000,0_0_1px_#000] font-bold text-3xl px-4 py-2">
-                      {formatPrice(
-                        p.priceRange.minVariantPrice.amount,
-                        p.priceRange.minVariantPrice.currencyCode
-                      )}
-                    </span>
-                  </div>
+                  {p.availableForSale ? (
+                    <>
+                      {/* Price overlay on desktop hover */}
+                      <div className="absolute inset-0 hidden lg:flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity duration-200">
+                        <span className="text-white text-shadow-[0_0_1px_#000,0_0_1px_#000,0_0_1px_#000,0_0_1px_#000] font-bold text-4xl lg:text-5xl bg-opacity-80 px-4 py-2">
+                          {formatPrice(
+                            p.priceRange.minVariantPrice.amount,
+                            p.priceRange.minVariantPrice.currencyCode
+                          )}
+                        </span>
+                      </div>
+
+                      {/* Mobile: always show price because hover is unavailable */}
+                      <div className="absolute inset-0 flex lg:hidden items-center justify-center">
+                        <span className="text-white text-shadow-[0_0_1px_#000,0_0_1px_#000,0_0_1px_#000,0_0_1px_#000] font-bold text-3xl px-4 py-2">
+                          {formatPrice(
+                            p.priceRange.minVariantPrice.amount,
+                            p.priceRange.minVariantPrice.currencyCode
+                          )}
+                        </span>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="absolute inset-0 flex items-center justify-center">
+                      <span className="text-white text-shadow-[0_0_1px_#000,0_0_1px_#000,0_0_1px_#000,0_0_1px_#000] font-bold text-3xl lg:text-5xl px-4 py-2">
+                        SOLD OUT
+                      </span>
+                    </div>
+                  )}
                 </a>
               </div>
-            ))}
+              );
+            })}
           </div>
 
           {/* Terms + copyright as part of scroll content */}
